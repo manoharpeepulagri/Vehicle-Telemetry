@@ -1,5 +1,5 @@
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Form, Response, Depends, HTTPException, status, Cookie
+from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from fastapi import Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -8,14 +8,28 @@ from fastapi_mqtt import FastMQTT, MQTTConfig
 import json
 import uvicorn
 from pathlib import Path
-from collections import defaultdict
+from collections import defaultdict, deque
 import csv
 import os
 import math
 from datetime import datetime, timedelta
-from collections import deque
+from typing import Optional
+import pytz  # <--- NEW IMPORT
 
 app = FastAPI()
+
+# --- CONFIGURATION ---
+ADMIN_USER = "Sedyam"
+ADMIN_PASS = "Plough789"
+SESSION_COOKIE = "vehicle_fleet_session"
+
+# --- TIMEZONE FIX ---
+# Define IST Timezone
+IST = pytz.timezone('Asia/Kolkata')
+
+def get_ist_now():
+    """Returns current time in IST"""
+    return datetime.now(IST)
 
 # --- 1. CORS Middleware ---
 app.add_middleware(
@@ -33,12 +47,15 @@ LOG_DIR = "logs"
 os.makedirs(LOG_DIR, exist_ok=True)
 
 # Throttling tracker for stress logs
-stress_log_tracker = defaultdict(lambda: datetime.min)
+stress_log_tracker = defaultdict(lambda: datetime.min.replace(tzinfo=IST))
+
+# Last known good values for every vehicle (Fill-Forward Memory)
+vehicle_state_memory = defaultdict(dict)
 
 def cleanup_old_logs():
-    """Deletes logs that do not match today's date."""
+    """Deletes logs that do not match today's date (in IST)."""
     try:
-        today_str = datetime.now().strftime("%Y-%m-%d")
+        today_str = get_ist_now().strftime("%Y-%m-%d")
         for filename in os.listdir(LOG_DIR):
             if filename.endswith(".csv") and "stress_events" not in filename:
                 if not filename.startswith(today_str):
@@ -47,34 +64,37 @@ def cleanup_old_logs():
                     except: pass
     except Exception as e:
         print(f"Cleanup Error: {e}")
-# --- ADD AT TOP LEVEL ---
-# This dictionary stores the last known good values for every vehicle
-vehicle_state_memory = defaultdict(dict)
 
 def save_to_csv(vehicle_id, data):
     """Saves telemetry data with Fill-Forward (Sample & Hold) logic."""
     try:
         cleanup_old_logs()
 
-        today = datetime.now().strftime("%Y-%m-%d")
+        # FIXED: Use IST date for filename
+        today = get_ist_now().strftime("%Y-%m-%d")
         filename = f"{LOG_DIR}/{today}_{vehicle_id}.csv"
         file_exists = os.path.isfile(filename)
 
         gnss = data.get('gnss', {}) or {}
         signals = data.get('signals', {}) or {}
-        timestamp_unix = data.get('timestamp', int(datetime.now().timestamp() * 1000))
+        timestamp_unix = data.get('timestamp')
         
+        # FIXED: Handle Timestamp to be IST
         try:
-            ts_dt = datetime.fromtimestamp(timestamp_unix / 1000) if timestamp_unix > 1e10 else datetime.fromtimestamp(timestamp_unix)
+            if timestamp_unix:
+                # If timestamp is from device (epoch), convert to IST
+                ts_dt = datetime.fromtimestamp(timestamp_unix / 1000 if timestamp_unix > 1e10 else timestamp_unix, IST)
+            else:
+                # Use server time in IST
+                ts_dt = get_ist_now()
+            
             timestamp_str = ts_dt.strftime("%H:%M:%S")
         except:
-            timestamp_str = datetime.now().strftime("%H:%M:%S")
+            timestamp_str = get_ist_now().strftime("%H:%M:%S")
 
         # --- FILL FORWARD LOGIC ---
-        # Get the memory for this specific vehicle
         mem = vehicle_state_memory[vehicle_id]
 
-        # Function to get value from current signal OR fallback to memory
         def get_val(keys, state_key):
             val = None
             if isinstance(keys, list):
@@ -85,18 +105,14 @@ def save_to_csv(vehicle_id, data):
             else:
                 val = signals.get(keys)
             
-            # If current value is valid, update memory
             if val is not None:
                 mem[state_key] = val
                 return val
-            
-            # If current is null, return memory (or None if never seen)
             return mem.get(state_key)
 
-        # Build row using the smart getter
         row = {
             "timestamp": timestamp_str,
-            "lat": gnss.get('lat'), # GPS usually shouldn't be filled forward blindly to avoid jump lines
+            "lat": gnss.get('lat'), 
             "lon": gnss.get('lon'),
             "altitude": gnss.get('alt'),
             "satellites": gnss.get('sats'),
@@ -137,17 +153,14 @@ def save_to_csv(vehicle_id, data):
             "slaves": get_val('NoOfSlaves', 'slaves')
         }
 
-        # Save back to global memory
         vehicle_state_memory[vehicle_id] = mem
 
         with open(filename, mode='a', newline='') as f:
             writer = csv.DictWriter(f, fieldnames=row.keys())
             if not file_exists: writer.writeheader()
-            writer.writerow(row)
-            
+            writer.writerow(row)     
     except Exception as e:
         print(f"❌ CSV Error: {e}")
-
 
 def check_stress_events(vehicle_id, data):
     """Logs stress events (throttled)."""
@@ -158,17 +171,16 @@ def check_stress_events(vehicle_id, data):
         
         if motor_current > 80 or motor_temp > 80:
             last_log = stress_log_tracker[vehicle_id]
-            if datetime.now() - last_log < timedelta(seconds=60):
+            # FIXED: Compare timezone-aware datetimes
+            if get_ist_now() - last_log < timedelta(seconds=60):
                 return
 
-            stress_log_tracker[vehicle_id] = datetime.now()
-            
+            stress_log_tracker[vehicle_id] = get_ist_now()
             filename = f"{LOG_DIR}/stress_events.csv"
             file_exists = os.path.isfile(filename)
-            
             row = {
-                "date": datetime.now().strftime("%Y-%m-%d"),
-                "time": datetime.now().strftime("%H:%M:%S"),
+                "date": get_ist_now().strftime("%Y-%m-%d"),
+                "time": get_ist_now().strftime("%H:%M:%S"),
                 "vehicle_id": vehicle_id,
                 "reason": [],
                 "value_current": motor_current,
@@ -185,43 +197,35 @@ def check_stress_events(vehicle_id, data):
                 print(f"⚠️  STRESS EVENT [{vehicle_id}]: {row['reason']}")
     except: pass
 
-# # --- Calculations ---
-# def calculate_distances(points):
-#     """
-#     Calculates total distance AND spray distance.
-#     points: list of [lat, lon, spray_status]
-#     """
-#     total_km = 0.0
-#     spray_km = 0.0
-#     R = 6371  # Earth radius km
-
-#     for i in range(len(points) - 1):
-#         lat1, lon1, s1 = points[i]
-#         lat2, lon2, s2 = points[i+1]
-
-#         dlat = math.radians(lat2 - lat1)
-#         dlon = math.radians(lon2 - lon1)
-#         a = (math.sin(dlat / 2)**2 +
-#              math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) *
-#              math.sin(dlon / 2)**2)
-#         c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-#         distance = R * c
-
-#         if distance > 0.0005: # Noise filter 0.5m
-#             total_km += distance
-#             try:
-#                 if int(float(s1)) == 1: 
-#                     spray_km += distance
-#             except:
-#                 pass
-
-#     return round(total_km, 3), round(spray_km, 3)
+def calculate_distances(points):
+    """Calculates total distance AND spray distance."""
+    total_km = 0.0
+    spray_km = 0.0
+    R = 6371  # Earth radius km
+    for i in range(len(points) - 1):
+        lat1, lon1 = points[i][0], points[i][1]
+        lat2, lon2 = points[i+1][0], points[i+1][1]
+        spray_status = points[i][2]
+        
+        dlat = math.radians(lat2 - lat1)
+        dlon = math.radians(lon2 - lon1)
+        a = (math.sin(dlat / 2)**2 +
+             math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) *
+             math.sin(dlon / 2)**2)
+        c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+        distance = R * c
+        
+        if distance > 0.0005:
+            total_km += distance
+            if int(float(spray_status)) == 1:
+                spray_km += distance
+    return round(total_km, 3), round(spray_km, 3)
 
 # --- WebSocket Manager ---
 class ConnectionManager:
     def __init__(self):
         self.active_connections: dict[str, list[WebSocket]] = defaultdict(list)
-        self.vehicle_data: dict[str, dict] = {}  # Track latest data per vehicle
+        self.vehicle_data: dict[str, dict] = {} 
 
     async def connect(self, websocket: WebSocket, vehicle_id: str):
         await websocket.accept()
@@ -232,25 +236,16 @@ class ConnectionManager:
         if vehicle_id in self.active_connections:
             if websocket in self.active_connections[vehicle_id]:
                 self.active_connections[vehicle_id].remove(websocket)
-                print(f"❌ WebSocket disconnected for vehicle: {vehicle_id}")
 
     async def broadcast_to_vehicle(self, data: dict, vehicle_id: str):
-        """Broadcast only to the specific vehicle's connections."""
-        if vehicle_id not in self.active_connections: 
-            return
-        
-        # Store latest vehicle data
+        if vehicle_id not in self.active_connections: return
         self.vehicle_data[vehicle_id] = data
-        
         text = json.dumps(data)
         dead = []
         for ws in self.active_connections[vehicle_id]:
-            try: 
-                await ws.send_text(text)
-            except: 
-                dead.append(ws)
-        for ws in dead: 
-            self.disconnect(ws, vehicle_id)
+            try: await ws.send_text(text)
+            except: dead.append(ws)
+        for ws in dead: self.disconnect(ws, vehicle_id)
 
 manager = ConnectionManager()
 
@@ -274,33 +269,89 @@ def handle_connect(client, flags, rc, properties):
 
 @mqtt.on_message()
 async def handle_message(client, topic, payload, qos, properties):
-    try:
-        parts = topic.split('/')
-        if len(parts) >= 2:
-            vid = parts[1]
-            data = json.loads(payload.decode())
-            
-            # CRITICAL: Stamp data with vehicle_id for filtering
-            data['vehicle_id'] = vid
-            
-            print(f"📨 Message from {vid}")
-            
-            await run_in_threadpool(save_to_csv, vid, data)
-            await run_in_threadpool(check_stress_events, vid, data)
-            
-            # Broadcast ONLY to this vehicle's subscribers
-            await manager.broadcast_to_vehicle(data, vid)
-    except Exception as e:
-        print(f"❌ MQTT Error: {e}")
+    parts = topic.split('/')
+    if len(parts) >= 2:
+        vid = parts[1]
+        data = json.loads(payload.decode())
 
-# --- Endpoints ---
+        data["vehicle_id"] = vid
+        data["timestamp"] = int(get_ist_now().timestamp() * 1000)
+
+        await run_in_threadpool(save_to_csv, vid, data)
+        await run_in_threadpool(check_stress_events, vid, data)
+        await manager.broadcast_to_vehicle(data, vid)
+
+
+# ================================
+# === AUTHENTICATION LOGIC ===
+# ================================
+
+def get_current_user(vehicle_fleet_session: Optional[str] = Cookie(None)):
+    """Dependency to check if user is logged in via cookie"""
+    if vehicle_fleet_session != "authenticated_admin":
+        return None
+    return vehicle_fleet_session
+
+@app.get("/login", response_class=HTMLResponse)
+async def login_page(request: Request):
+    """Serve the login HTML page"""
+    return templates.TemplateResponse("login.html", {"request": request})
+
+@app.post("/login")
+async def login(response: Response, request: Request, username: str = Form(...), password: str = Form(...)):
+    """Handle login form submission"""
+    if username == ADMIN_USER and password == ADMIN_PASS:
+        # Create redirect to dashboard
+        response = RedirectResponse(url="/", status_code=status.HTTP_302_FOUND)
+        # Set a session cookie
+        response.set_cookie(
+            key=SESSION_COOKIE, 
+            value="authenticated_admin", 
+            httponly=True, 
+            max_age=86400  # 24 hours
+        )
+        return response
+    else:
+        return templates.TemplateResponse("login.html", {"request": request, "error": "Invalid Credentials"})
+
+@app.get("/logout")
+async def logout(response: Response):
+    """Logout and clear cookie"""
+    response = RedirectResponse(url="/login", status_code=status.HTTP_302_FOUND)
+    response.delete_cookie(key=SESSION_COOKIE)
+    return response
+
+# ================================
+# === PROTECTED APP ENDPOINTS ===
+# ================================
+
 @app.get("/", response_class=HTMLResponse)
-async def index(request: Request):
-    return templates.TemplateResponse("index.html", {"request": request})
+async def index(request: Request, user: Optional[str] = Depends(get_current_user)):
+    """Protected Dashboard"""
+    if not user:
+        return RedirectResponse(url="/login", status_code=status.HTTP_302_FOUND)
+    
+    # Create the response object
+    response = templates.TemplateResponse("index.html", {"request": request})
+    
+    # Force the browser to NOT cache the page
+    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
+    
+    return response
 
 @app.websocket("/ws/vehicle/{vehicle_id}")
 async def vehicle_ws(websocket: WebSocket, vehicle_id: str):
-    """WebSocket endpoint for vehicle-specific updates."""
+    """Protected WebSocket"""
+    # Check for authentication cookie in the websocket handshake
+    cookie = websocket.cookies.get(SESSION_COOKIE)
+    
+    if cookie != "authenticated_admin":
+        print(f"❌ Unauthenticated WebSocket attempt for {vehicle_id}")
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
     await manager.connect(websocket, vehicle_id)
     try:
         while True:
@@ -312,9 +363,13 @@ async def vehicle_ws(websocket: WebSocket, vehicle_id: str):
         manager.disconnect(websocket, vehicle_id)
 
 @app.get("/history/{vehicle_id}")
-async def get_history(vehicle_id: str):
-    """Fetch today's history for specific vehicle."""
-    today = datetime.now().strftime("%Y-%m-%d")
+async def get_history(vehicle_id: str, user: Optional[str] = Depends(get_current_user)):
+    """Protected History Endpoint"""
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    # FIXED: Look for file using IST date
+    today = get_ist_now().strftime("%Y-%m-%d")
     filename = f"{LOG_DIR}/{today}_{vehicle_id}.csv"
     path = []
     last_state = None
@@ -323,12 +378,7 @@ async def get_history(vehicle_id: str):
         try:
             with open(filename, mode='r') as f:
                 reader = csv.DictReader(f)
-                
-                # 1. Read all rows to build path
-                # Note: For very large files, this list conversion might be heavy, 
-                # but it allows us to easily get the last row.
                 rows = list(reader)
-                
                 for row in rows:
                     if row.get('lat') and row.get('lon'):
                         try:
@@ -337,13 +387,9 @@ async def get_history(vehicle_id: str):
                             spray = float(row.get('spray_pump_status', 0))
                             field_mode = float(row.get('field_mode', 0))
                             path.append([lat, lon, spray, field_mode])
-                        except: 
-                            continue
-                
-                # 2. Grab the very last row for dashboard persistence
+                        except: continue
                 if rows:
                     last_state = rows[-1]
-
         except Exception as e:
             print(f"❌ History read error: {e}")
     
@@ -353,47 +399,17 @@ async def get_history(vehicle_id: str):
         "path": path,
         "gps_distance_km": total_km,
         "spray_distance_km": spray_km,
-        "last_state": last_state  # <--- Sending the last known values
+        "last_state": last_state
     })
 
-
-def calculate_distances(points):
-    """
-    Calculates total distance AND spray distance from GPS points.
-    points: list of [lat, lon, spray_status, field_mode]
-    """
-    total_km = 0.0
-    spray_km = 0.0
-    R = 6371  # Earth radius in km
-
-    for i in range(len(points) - 1):
-        lat1, lon1 = points[i][0], points[i][1]
-        lat2, lon2 = points[i+1][0], points[i+1][1]
-        spray_status = points[i][2]  # spray_status at current point
-
-        # Haversine formula
-        dlat = math.radians(lat2 - lat1)
-        dlon = math.radians(lon2 - lon1)
-        a = (math.sin(dlat / 2)**2 +
-             math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) *
-             math.sin(dlon / 2)**2)
-        c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-        distance = R * c
-
-        # Only count if distance > 0.5m (noise filter)
-        if distance > 0.0005:
-            total_km += distance
-            # Add to spray_km only if spraying
-            if int(float(spray_status)) == 1:
-                spray_km += distance
-
-    return round(total_km, 3), round(spray_km, 3)
-
-
 @app.get("/download/{vehicle_id}")
-async def download_csv(vehicle_id: str):
-    """Download today's CSV for a specific vehicle."""
-    today = datetime.now().strftime("%Y-%m-%d")
+async def download_csv(vehicle_id: str, user: Optional[str] = Depends(get_current_user)):
+    """Protected Download Endpoint"""
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+        
+    # FIXED: Download file using IST date
+    today = get_ist_now().strftime("%Y-%m-%d")
     filename = f"{LOG_DIR}/{today}_{vehicle_id}.csv"
     
     if os.path.exists(filename):
@@ -401,4 +417,5 @@ async def download_csv(vehicle_id: str):
     return JSONResponse({"error": "No data found"}, status_code=404)
 
 if __name__ == "__main__":
-    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
+    # IMPORTANT: Run with workers=1 to prevent memory fragmentation
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, workers=1)

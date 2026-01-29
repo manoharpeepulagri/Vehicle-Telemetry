@@ -172,6 +172,7 @@
             <select id="vehicleSelect" class="vehicle-select">
                 <option value="nandi_1" selected>Nandi 1</option>
                 <option value="nandi_2">Nandi 2</option>
+                <option value="nandi_db03">Nandi 3</option>
             </select>
         </div>
       </h1>
@@ -458,9 +459,18 @@
       }
     }, 1000);
 
-    function resetConnectionTimer() {
+    function resetConnectionTimer(msgTimestamp) {
       lastMessageTime = Date.now();
+      
+      // Use the actual message timestamp if provided, otherwise current time
+    if (msgTimestamp && !isNaN(msgTimestamp)) {
+      const ts = msgTimestamp > 1e10 ? msgTimestamp : msgTimestamp * 1000;
+      lastMessageTimeFormatted = new Date(ts).toLocaleTimeString();
+    } else {
       lastMessageTimeFormatted = new Date().toLocaleTimeString();
+    }
+
+      
       updateConnectionStatus('connected');
       
       if(connectionStatusTimer) clearTimeout(connectionStatusTimer);
@@ -730,14 +740,14 @@ function handleMessage(ev) {
             const data = JSON.parse(ev.data);
             if (data.vehicle_id && data.vehicle_id !== selectedVehicle) return;
 
-            resetConnectionTimer();
+            const ts = data.timestamp || new Date().getTime();
+            resetConnectionTimer(ts);
             const today = new Date().toLocaleDateString();
             if (today !== dashboardDate) { clearAllDashboard(); dashboardDate = today; }
 
             const gnss = data.gnss || data.location || {};
             const sig = data.signals || data || {};
             const heading = data.vehicle_direction_deg || 0;
-            const ts = data.timestamp || new Date().getTime();
 
             // 1. Update Diagnostics (uses sample & hold internally now)
             updateDiagnostics(sig, ts);
@@ -771,7 +781,8 @@ function handleMessage(ev) {
                     marker.setLatLng(ll);
                 }
                 const arrow = document.getElementById('vehicle-arrow');
-                if (arrow) arrow.style.transform = `rotate(${heading}deg)`;
+                // Add 180 to flip the arrow direction
+                if (arrow) arrow.style.transform = `rotate(${Number(heading) + 0}deg)`;
                 
                 // Pass the held state to path drawing
                 addPointToPath(ll, isSpraying, isFieldMode);
@@ -779,25 +790,42 @@ function handleMessage(ev) {
 
             // 3. Update Dashboard Cards (Sample & Hold)
             
-            // Total SOC (displayed as big text)
-            const socTotal = safeGet(sig, 'ActualSOCPercentage', 'SOC');
-            if (socTotal !== null && socTotal !== undefined) {
-                document.getElementById('socText').textContent = Math.round(socTotal);
-            }
-
-            // PACK 1 Logic
-            updateIfValid('socP1', safeGet(sig, 'pack1_socpercentage'), v => v + '%');
+            // PACK 1 & 2 Logic - Get individual pack SOC values
+            const pack1Soc = safeGet(sig, 'pack1_socpercentage');
+            const pack2Soc = safeGet(sig, 'pack2_socpercentage');
+            
+            updateIfValid('socP1', pack1Soc, v => v + '%');
             document.getElementById('socP1').textContent = lastDataValues.socP1;
 
             updateIfValid('energyP1', safeGet(sig, 'pack1_energy'), v => v + ' Wh');
             document.getElementById('energyP1').textContent = lastDataValues.energyP1;
 
-            // PACK 2 Logic
-            updateIfValid('socP2', safeGet(sig, 'pack2_socpercentage'), v => v + '%');
+            updateIfValid('socP2', pack2Soc, v => v + '%');
             document.getElementById('socP2').textContent = lastDataValues.socP2;
 
             updateIfValid('energyP2', safeGet(sig, 'pack2_energy'), v => v + ' Wh');
             document.getElementById('energyP2').textContent = lastDataValues.energyP2;
+            
+            // Total SOC (displayed as big text)
+            // Logic: If both packs have SOC data, average them. If only one has data, use that one.
+            let socTotal = null;
+            if (pack1Soc !== null && pack1Soc !== undefined && pack2Soc !== null && pack2Soc !== undefined) {
+                // Both packs available - calculate average
+                socTotal = (Number(pack1Soc) + Number(pack2Soc)) / 2;
+            } else if (pack1Soc !== null && pack1Soc !== undefined) {
+                // Only pack1 available
+                socTotal = pack1Soc;
+            } else if (pack2Soc !== null && pack2Soc !== undefined) {
+                // Only pack2 available
+                socTotal = pack2Soc;
+            } else {
+                // Fallback to ActualSOCPercentage or SOC if available
+                socTotal = safeGet(sig, 'ActualSOCPercentage', 'SOC');
+            }
+            
+            if (socTotal !== null && socTotal !== undefined) {
+                document.getElementById('socText').textContent = Math.round(socTotal);
+            }
             
             // Total Energy
             updateIfValid('batEnergy', safeGet(sig, 'BatteryEnergy'), v => Number(v).toFixed(2));
@@ -860,7 +888,7 @@ function handleMessage(ev) {
             else if (dFwd === 0 && dRev === 0) lastDataValues.drive = "N";
             document.getElementById('drive').textContent = lastDataValues.drive;
 
-            document.getElementById('lastUpdate').textContent = new Date().toLocaleTimeString();
+            document.getElementById('lastUpdate').textContent = lastMessageTimeFormatted;
 
         } catch (e) {
             console.error("Message handling error:", e);
@@ -902,34 +930,55 @@ function handleMessage(ev) {
         };
         
         // FETCH HISTORY
-// FIND THIS SECTION INSIDE connectVehicle function in index.html
 
 // ... inside connectVehicle(vid) ...
       
-      fetch(`/history/${vid}`, { signal: abortController.signal })
+      fetch(`/history/${vid}`, { signal: abortController.signal, credentials: 'same-origin' })
         .then(r => r.json())
         .then(d => {
           if (selectedVehicle !== vid) return;
           
-          // A. DRAW PATH (Existing Logic)
+          // A. DRAW PATH (FAST – batched rendering)
           if (d.path && d.path.length) {
-              d.path.forEach(pt => {
-                  const ll = [pt[0], pt[1]];
-                  const isSpraying = (pt[2] == 1);
-                  const isFieldMode = (pt[3] == 1);
-                  addPointToPath(ll, isSpraying, isFieldMode);
-                  currentLatLng = ll;
-              });
 
-              if (currentLatLng) {
-                  if (!marker) {
-                      marker = L.marker(currentLatLng, {icon: vehicleIcon}).addTo(vehicleLayer);
-                      map.setView(currentLatLng, 16);
+              let i = 0;
+              const path = d.path;
+              const BATCH_SIZE = 100; // you can tune: 50–200
+
+              function drawBatch() {
+                  let count = 0;
+
+                  while (i < path.length && count < BATCH_SIZE) {
+                      const pt = path[i];
+                      const ll = [pt[0], pt[1]];
+                      const isSpraying = (pt[2] == 1);
+                      const isFieldMode = (pt[3] == 1);
+
+                      addPointToPath(ll, isSpraying, isFieldMode);
+                      currentLatLng = ll;
+
+                      i++;
+                      count++;
+                  }
+
+                  if (i < path.length) {
+                      requestAnimationFrame(drawBatch);
                   } else {
-                      marker.setLatLng(currentLatLng);
+                      // Final marker placement
+                      if (currentLatLng) {
+                          if (!marker) {
+                              marker = L.marker(currentLatLng, {icon: vehicleIcon}).addTo(vehicleLayer);
+                              map.setView(currentLatLng, 16);
+                          } else {
+                              marker.setLatLng(currentLatLng);
+                          }
+                      }
                   }
               }
+
+              drawBatch();
           }
+
           
           if (d.gps_distance_km !== undefined) document.getElementById('gpsDist').textContent = d.gps_distance_km + ' km';
           if (d.spray_distance_km !== undefined) document.getElementById('sprayDist').textContent = d.spray_distance_km + ' km';
